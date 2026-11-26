@@ -1,0 +1,286 @@
+#!/usr/bin/env node
+// kvm.js - drive the Lab JetKVM web UI from the shell.
+// A daemon keeps one Edge page open (so the WebRTC stream stays up);
+// the client sends it commands over HTTP on 127.0.0.1 only.
+// See README.md. Never automates the login form: `kvm login` opens a window for a human.
+
+const { chromium } = require('playwright');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const KVM_URL = process.env.KVM_URL || 'http://192.168.1.160';
+const PORT = Number(process.env.KVM_PORT || 47160);
+const ROOT = __dirname;
+const PROFILE = path.join(ROOT, 'profile');
+const COOKIES = path.join(PROFILE, 'kvm-cookies.json'); // session cookie kept across restarts (gitignored)
+const SHOTS = path.join(ROOT, 'shots');
+const LOG = path.join(ROOT, 'kvm.log');
+const HEADLESS = process.env.KVM_HEADED ? false : true;
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+// ---------------------------------------------------------------- browser helpers
+
+async function launch(headless) {
+  const ctx = await chromium.launchPersistentContext(PROFILE, {
+    channel: 'msedge',
+    headless,
+    viewport: { width: 1600, height: 1000 },
+    args: ['--autoplay-policy=no-user-gesture-required'],
+  });
+  // Count bytes sent on each WebRTC data channel, so status can show input really goes out.
+  await ctx.addInitScript(() => {
+    window.__kvmSent = {};
+    const send = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (d) {
+      const n = d && (d.byteLength ?? d.length ?? d.size) || 0;
+      window.__kvmSent[this.label] = (window.__kvmSent[this.label] || 0) + n;
+      return send.call(this, d);
+    };
+  });
+  if (fs.existsSync(COOKIES)) {
+    try { await ctx.addCookies(JSON.parse(fs.readFileSync(COOKIES, 'utf8'))); } catch {}
+  }
+  const page = ctx.pages()[0] || await ctx.newPage();
+  return { ctx, page };
+}
+
+const atLogin = page => /\/login|\/welcome|\/signup/.test(page.url());
+
+async function videoInfo(page) {
+  return page.evaluate(() => {
+    const v = document.querySelector('video');
+    if (!v) return { present: false };
+    return { present: true, width: v.videoWidth, height: v.videoHeight, playing: !v.paused && v.readyState >= 2 };
+  }).catch(() => ({ present: false }));
+}
+
+// ---------------------------------------------------------------- daemon
+
+async function daemon() {
+  const log = (...a) => fs.appendFileSync(LOG, `${new Date().toISOString()} ${a.join(' ')}\n`);
+  const { ctx, page } = await launch(HEADLESS);
+  page.on('console', m => { if (m.type() === 'error') log('console:', m.text().slice(0, 200)); });
+  await page.goto(KVM_URL, { waitUntil: 'domcontentloaded' });
+  log('daemon up', page.url());
+
+  // Make sure the main view with a live video is up; reload once if the stream died.
+  async function ensure() {
+    if (atLogin(page)) throw new Error('at the login page: run `kvm login` first');
+    for (let i = 0; i < 40; i++) {
+      const v = await videoInfo(page);
+      if (v.present && v.width > 0) return v;
+      if (i === 20) { log('no video, reloading'); await page.reload({ waitUntil: 'domcontentloaded' }); }
+      await sleep(500);
+    }
+    throw new Error('no video from the KVM (Lab off, or no HDMI signal?)');
+  }
+
+  async function shot(file) {
+    await ensure();
+    const data = await page.evaluate(() => {
+      const v = document.querySelector('video');
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth; c.height = v.videoHeight;
+      c.getContext('2d').drawImage(v, 0, 0);
+      return c.toDataURL('image/png').split(',')[1];
+    });
+    fs.mkdirSync(SHOTS, { recursive: true });
+    const out = file ? path.resolve(file) : path.join(SHOTS, `kvm-${stamp()}.png`);
+    fs.writeFileSync(out, Buffer.from(data, 'base64'));
+    return out;
+  }
+
+  // Real keyboard events into the page; the JetKVM UI turns them into USB HID reports.
+  // We never click the video (that would send a mouse click to the target).
+  async function keys(list, repeat = 1, delay = 100) {
+    await ensure();
+    await page.evaluate(() => { document.activeElement?.blur?.(); document.querySelector('video')?.focus?.(); });
+    for (let r = 0; r < repeat; r++) {
+      for (const k of list) { await page.keyboard.press(normKey(k)); await sleep(delay); }
+    }
+    return `sent ${list.join(' ')} x${repeat}`;
+  }
+
+  async function atxPanel() {
+    const btn = name => page.getByRole('button', { name, exact: true });
+    if (await btn('Reset').count()) return;
+    await page.getByRole('button', { name: /^Extension/ }).first().click();
+    // The popover shows the ATX panel directly if the extension is already active, else a list with Load.
+    const load = page.getByRole('button', { name: /^Load$/ });
+    await btn('Reset').or(load).first().waitFor({ timeout: 5000 });
+    if (!(await btn('Reset').count())) await load.first().click();
+    await btn('Reset').waitFor({ timeout: 5000 });
+  }
+
+  async function atx(action) {
+    await ensure();
+    await atxPanel();
+    if (action === 'panel') return 'ATX panel open';
+    if (action === 'reset') await page.getByRole('button', { name: 'Reset', exact: true }).click();
+    else if (action === 'power') await page.getByRole('button', { name: 'Power', exact: true }).click();
+    else if (action === 'power-long') {
+      const long = page.getByRole('button', { name: /long/i });
+      if (await long.count()) await long.first().click();
+      else { // the panel says "Hold for 3s to force off": hold Power 4 s
+        const b = await page.getByRole('button', { name: 'Power', exact: true }).boundingBox();
+        await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+        await page.mouse.down(); await sleep(4000); await page.mouse.up();
+      }
+    } else throw new Error('atx needs panel|power|reset|power-long');
+    log('atx', action);
+    return `atx ${action} pressed`;
+  }
+
+  async function status() {
+    const out = { url: page.url(), loggedIn: !atLogin(page) };
+    out.video = await videoInfo(page);
+    out.dataChannelBytesSent = await page.evaluate(() => window.__kvmSent).catch(() => null);
+    // ATX LEDs: shown in the ATX panel as icons, green when lit, grey when off.
+    out.atx = await page.evaluate(() => {
+      const leds = {};
+      for (const s of document.querySelectorAll('span')) {
+        const m = s.textContent.trim().match(/^(Power|HDD) LED$/);
+        if (m) leds[m[1].toLowerCase() + 'Led'] = /green/.test(s.querySelector('svg')?.getAttribute('class') || '') ? 'on' : 'off';
+      }
+      return Object.keys(leds).length ? leds : 'ATX panel not open (`kvm atx panel`)';
+    }).catch(() => null);
+    return out;
+  }
+
+  async function bios() {
+    await atx('reset');
+    const end = Date.now() + 25000;
+    let n = 0;
+    while (Date.now() < end) { await page.keyboard.press('Delete'); n++; await sleep(200); }
+    await sleep(1500);
+    return { deletes: n, shot: await shot() };
+  }
+
+  const handlers = {
+    status: () => status(),
+    shot: a => shot(a.file),
+    key: a => keys(a.keys, a.repeat, a.delay),
+    type: async a => { await ensure(); await page.keyboard.type(a.text, { delay: 60 }); return `typed ${a.text.length} chars`; },
+    atx: a => atx(a.action),
+    bios: () => bios(),
+    // debug, read-only: visible buttons and their labels, for fixing selectors when the UI changes
+    buttons: () => page.evaluate(() => [...document.querySelectorAll('button')]
+      .filter(b => b.offsetParent).map(b => (b.innerText || b.getAttribute('aria-label') || b.title || '').trim()).filter(Boolean)),
+    stop: async () => { setTimeout(async () => { await ctx.close().catch(() => {}); process.exit(0); }, 100); return 'stopping'; },
+  };
+
+  // Open the ATX panel once at start (UI only, presses nothing) so status can read the LEDs.
+  let queue = sleep(3000).then(() => atLogin(page) ? null : ensure().then(atxPanel))
+    .catch(e => log('ATX panel not opened at start:', e.message)); // one command at a time
+  http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      queue = queue.then(async () => {
+        let reply;
+        try {
+          const a = JSON.parse(body || '{}');
+          const h = handlers[a.cmd];
+          if (!h) throw new Error(`unknown command ${a.cmd}`);
+          reply = { ok: true, result: await h(a) };
+        } catch (e) { reply = { ok: false, error: e.message }; log('error', e.message); }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reply));
+      });
+    });
+  }).listen(PORT, '127.0.0.1', () => log('listening on 127.0.0.1:' + PORT));
+}
+
+// ---------------------------------------------------------------- client
+
+const KEY_ALIASES = { del: 'Delete', esc: 'Escape', enter: 'Enter', return: 'Enter', tab: 'Tab', space: 'Space',
+  up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', pgup: 'PageUp', pgdn: 'PageDown',
+  shift: 'Shift', ctrl: 'Control', alt: 'Alt', plus: 'NumpadAdd', minus: 'NumpadSubtract' };
+function normKey(k) {
+  return k.split('+').length > 1 && k !== '+'
+    ? k.split('+').map(normKey).join('+')
+    : KEY_ALIASES[k.toLowerCase()] || (/^f\d+$/i.test(k) ? k.toUpperCase() : k);
+}
+
+function call(payload, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, method: 'POST', path: '/', timeout: timeoutMs }, res => {
+      let d = ''; res.on('data', c => d += c); res.on('end', () => resolve(JSON.parse(d)));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.end(JSON.stringify(payload));
+  });
+}
+const running = () => call({ cmd: 'status' }, 3000).then(() => true, () => false);
+
+async function login() {
+  if (await running()) { console.log('Daemon is running; `kvm stop` first (they share the browser profile).'); return 1; }
+  const { ctx, page } = await launch(false);
+  await page.goto(KVM_URL);
+  console.log('Edge window open on the KVM. Sign in there yourself; this exits when the main view loads.');
+  const end = Date.now() + 30 * 60000;
+  while (Date.now() < end) {
+    const v = await videoInfo(page);
+    if (!atLogin(page) && v.present) {
+      await sleep(2000);
+      fs.writeFileSync(COOKIES, JSON.stringify(await ctx.cookies()));
+      console.log('Signed in; main KVM view detected. Session saved to the profile.');
+      await ctx.close();
+      return 0;
+    }
+    await sleep(1000);
+  }
+  await ctx.close();
+  console.log('Timed out waiting for sign-in.');
+  return 1;
+}
+
+async function start() {
+  if (await running()) { console.log('already running'); return 0; }
+  const out = fs.openSync(LOG, 'a');
+  spawn(process.execPath, [__filename, '__daemon'], { detached: true, stdio: ['ignore', out, out], windowsHide: true }).unref();
+  for (let i = 0; i < 60; i++) { await sleep(500); if (await running()) { console.log('daemon started on 127.0.0.1:' + PORT); return 0; } }
+  console.log('daemon did not come up; see kvm.log'); return 1;
+}
+
+function parseKeyArgs(args) {
+  const o = { keys: [], repeat: 1, delay: 100 };
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--repeat') o.repeat = Number(args[++i]);
+    else if (args[i] === '--delay') o.delay = Number(args[++i]);
+    else o.keys.push(args[i]);
+  }
+  return o;
+}
+
+async function main() {
+  const [cmd, ...args] = process.argv.slice(2);
+  if (cmd === '__daemon') return daemon();
+  if (cmd === 'login') return login();
+  if (cmd === 'start') return start();
+  if (!cmd || cmd === 'help') {
+    console.log('kvm login | start | stop | status | shot [file] | key <keys...> [--repeat N] [--delay ms] | type "text" | atx panel|power|reset|power-long | bios | buttons');
+    return 0;
+  }
+  if (!(await running())) {
+    if (cmd === 'stop') { console.log('not running'); return 0; }
+    if (cmd === 'status') { console.log('daemon not running (`kvm start`)'); return 1; }
+    console.log('daemon not running: `kvm start` first'); return 1;
+  }
+  const payload = { cmd };
+  if (cmd === 'shot') payload.file = args[0];
+  if (cmd === 'key') Object.assign(payload, parseKeyArgs(args));
+  if (cmd === 'type') payload.text = args.join(' ');
+  if (cmd === 'atx') payload.action = args[0];
+  const r = await call(payload, 120000);
+  if (!r.ok) { console.error('error: ' + r.error); return 1; }
+  console.log(typeof r.result === 'string' ? r.result : JSON.stringify(r.result, null, 2));
+  return 0;
+}
+
+main().then(code => { if (typeof code === 'number') process.exitCode = code; }, e => { console.error(e.message); process.exitCode = 1; });
