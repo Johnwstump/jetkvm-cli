@@ -38,6 +38,11 @@ async function launch(headless) {
     RTCDataChannel.prototype.send = function (d) {
       const n = d && (d.byteLength ?? d.length ?? d.size) || 0;
       window.__kvmSent[this.label] = (window.__kvmSent[this.label] || 0) + n;
+      if (this.label === 'hidrpc' && !(d?.byteLength === 1)) { // last few HID messages (hex), minus 1-byte keepalives
+        const u = d instanceof ArrayBuffer ? new Uint8Array(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : null;
+        (window.__kvmHid ||= []).push(u ? [...u].map(b => b.toString(16).padStart(2, '0')).join(' ') : String(d));
+        if (window.__kvmHid.length > 30) window.__kvmHid.shift();
+      }
       return send.call(this, d);
     };
   });
@@ -70,17 +75,25 @@ async function daemon() {
   // Make sure the main view with a live video is up; reload once if the stream died.
   async function ensure() {
     if (atLogin(page)) throw new Error('at the login page: run `kvm login` first');
-    for (let i = 0; i < 40; i++) {
+    if (new URL(page.url()).pathname !== '/') await page.goto(KVM_URL, { waitUntil: 'domcontentloaded' }); // back from ui-goto
+    // A 2x2 video with a "Try again" overlay means the stream failed to start; retry, then reload.
+    for (let i = 0; i < 60; i++) {
       const v = await videoInfo(page);
-      if (v.present && v.width > 0) return v;
-      if (i === 20) { log('no video, reloading'); await page.reload({ waitUntil: 'domcontentloaded' }); }
+      if (v.present && v.width > 16) return v;
+      const retry = page.getByRole('button', { name: 'Try again' });
+      if (await retry.isVisible().catch(() => false)) { log('stream failed, Try again'); await retry.click().catch(() => {}); }
+      if (i === 30) { log('no video, reloading'); await page.reload({ waitUntil: 'domcontentloaded' }); }
       await sleep(500);
     }
     throw new Error('no video from the KVM (Lab off, or no HDMI signal?)');
   }
 
+  const noSignal = () => page.getByText('No HDMI signal detected').isVisible().catch(() => false);
+
   async function shot(file) {
     await ensure();
+    // With no HDMI signal the <video> keeps showing the last frame; don't pass that off as current.
+    if (await noSignal()) throw new Error('no HDMI signal from the target (off, or hung before video); last frame would be stale');
     const data = await page.evaluate(() => {
       const v = document.querySelector('video');
       const c = document.createElement('canvas');
@@ -94,13 +107,21 @@ async function daemon() {
     return out;
   }
 
+  // Hold each key HOLD ms: firmware (BIOS) polls the USB keyboard slowly and misses instant down/up taps.
+  const HOLD = Number(process.env.KVM_HOLD_MS || 80);
+  async function tap(combo) {
+    const parts = combo === '+' ? ['+'] : combo.split('+');
+    for (const p of parts) await page.keyboard.down(p);
+    await sleep(HOLD);
+    for (const p of parts.reverse()) await page.keyboard.up(p);
+  }
   // Real keyboard events into the page; the JetKVM UI turns them into USB HID reports.
   // We never click the video (that would send a mouse click to the target).
   async function keys(list, repeat = 1, delay = 100) {
     await ensure();
     await page.evaluate(() => { document.activeElement?.blur?.(); document.querySelector('video')?.focus?.(); });
     for (let r = 0; r < repeat; r++) {
-      for (const k of list) { await page.keyboard.press(normKey(k)); await sleep(delay); }
+      for (const k of list) { await tap(normKey(k)); await sleep(delay); }
     }
     return `sent ${list.join(' ')} x${repeat}`;
   }
@@ -155,7 +176,7 @@ async function daemon() {
     await atx('reset');
     const end = Date.now() + 25000;
     let n = 0;
-    while (Date.now() < end) { await page.keyboard.press('Delete'); n++; await sleep(200); }
+    while (Date.now() < end) { await tap('Delete'); n++; await sleep(200); }
     await sleep(1500);
     return { deletes: n, shot: await shot() };
   }
@@ -164,12 +185,54 @@ async function daemon() {
     status: () => status(),
     shot: a => shot(a.file),
     key: a => keys(a.keys, a.repeat, a.delay),
-    type: async a => { await ensure(); await page.keyboard.type(a.text, { delay: 60 }); return `typed ${a.text.length} chars`; },
+    // One held key per character, with a real Shift for capitals and symbols
+    // (page.keyboard.type sends "(" or "A" without Shift, so the target got "9" and "a").
+    type: async a => {
+      await ensure();
+      for (const ch of a.text) { await tap(charKey(ch)); await sleep(40); }
+      return `typed ${a.text.length} chars`;
+    },
     atx: a => atx(a.action),
     bios: () => bios(),
     // debug, read-only: visible buttons and their labels, for fixing selectors when the UI changes
     buttons: () => page.evaluate(() => [...document.querySelectorAll('button')]
       .filter(b => b.offsetParent).map(b => (b.innerText || b.getAttribute('aria-label') || b.title || '').trim()).filter(Boolean)),
+    // On-screen keyboard (react-simple-keyboard): open it, list its keys, or click keys on it.
+    vkey: async a => {
+      await ensure();
+      if (!(await page.locator('[data-skbtn]').count())) {
+        await page.getByRole('button', { name: 'Virtual Keyboard' }).click();
+        await page.locator('[data-skbtn]').first().waitFor({ timeout: 5000 });
+      }
+      if (!a.keys?.length) return [...new Set(await page.locator('[data-skbtn]').evaluateAll(els => els.map(e => e.getAttribute('data-skbtn'))))].join(' ');
+      for (let r = 0; r < (a.repeat || 1); r++) for (const k of a.keys) {
+        const b = page.locator(`[data-skbtn="${k}"]`).first();
+        if (!(await b.count())) throw new Error(`no on-screen key ${k} (run \`kvm vkey\` to list)`);
+        const box = await b.boundingBox();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down(); await sleep(HOLD); await page.mouse.up();
+        await sleep(a.delay ?? 100);
+      }
+      return `clicked on-screen ${a.keys.join(' ')} x${a.repeat || 1}`;
+    },
+    // KVM web UI navigation (settings pages etc.), not the target machine
+    'ui-goto': async a => { await page.goto(new URL(a.text || '/', KVM_URL).href, { waitUntil: 'domcontentloaded' }); await sleep(1500); return page.url(); },
+    'ui-click': async a => {
+      const t = a.text;
+      const el = page.getByRole('button', { name: t, exact: true }).or(page.getByRole('link', { name: t, exact: true }))
+        .or(page.getByRole('switch', { name: t })).or(page.getByRole('checkbox', { name: t })).first();
+      await el.click({ timeout: 5000 }); await sleep(800); return `clicked ${t}`;
+    },
+    'ui-selects': () => page.evaluate(() => [...document.querySelectorAll('select')].map((s, i) =>
+      `${i}: ${s.selectedOptions[0]?.text}  [${[...s.options].map(o => o.text).join(' | ')}]`)),
+    'ui-select': async a => { // "<index>=<option text>"
+      const [i, v] = a.text.split('=');
+      await page.locator('select').nth(Number(i)).selectOption({ label: v }); await sleep(1500); return `select ${i} = ${v}`;
+    },
+    // debug, read-only: last HID messages sent to the KVM
+    hid: () => page.evaluate(() => window.__kvmHid || []),
+    // debug, read-only: the page's visible text (overlays such as "No signal" or connection errors)
+    text: () => page.evaluate(() => document.body.innerText.slice(0, 3000)),
     stop: async () => { setTimeout(async () => { await ctx.close().catch(() => {}); process.exit(0); }, 100); return 'stopping'; },
   };
 
@@ -200,6 +263,20 @@ async function daemon() {
 const KEY_ALIASES = { del: 'Delete', esc: 'Escape', enter: 'Enter', return: 'Enter', tab: 'Tab', space: 'Space',
   up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', pgup: 'PageUp', pgdn: 'PageDown',
   shift: 'Shift', ctrl: 'Control', alt: 'Alt', plus: 'NumpadAdd', minus: 'NumpadSubtract' };
+// US layout: character -> key combo for tap()
+const SHIFTED = { '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5', '^': 'Digit6', '&': 'Digit7',
+  '*': 'Digit8', '(': 'Digit9', ')': 'Digit0', '_': 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight',
+  '|': 'Backslash', ':': 'Semicolon', '"': 'Quote', '<': 'Comma', '>': 'Period', '?': 'Slash', '~': 'Backquote' };
+const PLAIN = { ' ': 'Space', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash',
+  ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash', '`': 'Backquote', '\n': 'Enter', '\t': 'Tab' };
+function charKey(ch) {
+  if (/[a-z]/.test(ch)) return 'Key' + ch.toUpperCase();
+  if (/[A-Z]/.test(ch)) return 'Shift+Key' + ch;
+  if (/[0-9]/.test(ch)) return 'Digit' + ch;
+  if (SHIFTED[ch]) return 'Shift+' + SHIFTED[ch];
+  if (PLAIN[ch]) return PLAIN[ch];
+  throw new Error(`can't type character ${JSON.stringify(ch)}`);
+}
 function normKey(k) {
   return k.split('+').length > 1 && k !== '+'
     ? k.split('+').map(normKey).join('+')
@@ -264,7 +341,7 @@ async function main() {
   if (cmd === 'login') return login();
   if (cmd === 'start') return start();
   if (!cmd || cmd === 'help') {
-    console.log('kvm login | start | stop | status | shot [file] | key <keys...> [--repeat N] [--delay ms] | type "text" | atx panel|power|reset|power-long | bios | buttons');
+    console.log('kvm login | start | stop | status | shot [file] | key <keys...> [--repeat N] [--delay ms] | type "text" | atx panel|power|reset|power-long | bios | vkey [keys] | buttons | text | hid | ui-goto <path> | ui-click <label> | ui-selects | ui-select <i>=<option>');
     return 0;
   }
   if (!(await running())) {
@@ -274,8 +351,8 @@ async function main() {
   }
   const payload = { cmd };
   if (cmd === 'shot') payload.file = args[0];
-  if (cmd === 'key') Object.assign(payload, parseKeyArgs(args));
-  if (cmd === 'type') payload.text = args.join(' ');
+  if (cmd === 'key' || cmd === 'vkey') Object.assign(payload, parseKeyArgs(args));
+  if (cmd === 'type' || cmd.startsWith('ui-')) payload.text = args.join(' ');
   if (cmd === 'atx') payload.action = args[0];
   const r = await call(payload, 120000);
   if (!r.ok) { console.error('error: ' + r.error); return 1; }

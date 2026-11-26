@@ -19,6 +19,10 @@ kvm atx panel              # just open the ATX panel (no buttons pressed)
 kvm atx power|reset|power-long   # ATX buttons; power-long holds Power 4 s (force off)
 kvm buttons                # debug: list the UI's visible buttons (read-only)
 kvm bios                   # ATX reset, Delete every 200 ms for 25 s, then a shot
+kvm vkey [KeyName...]      # click keys on the UI's on-screen keyboard; no args lists names (Enter, KeyA, ShiftLeft...)
+kvm text | hid             # debug: the UI's visible text; the last HID messages sent
+kvm ui-goto settings/hardware   # KVM web UI pages (no leading slash in Git Bash)
+kvm ui-selects | ui-select 4="Keyboard Only" | ui-click <label>   # KVM settings (changes the KVM, not the target)
 kvm stop
 ```
 
@@ -41,6 +45,18 @@ The daemon and `kvm login` share the profile, so only one runs at a time.
 - Screenshots draw the `<video>` frame to a canvas at its native size.
 - `atx` opens the ATX Power Control extension (Extension, then Load if it is not already active) if its panel is not showing, then clicks its buttons. The daemon opens that panel at start so `status` can read the LEDs (icons: green = lit, grey = off).
 - Log: `kvm.log`.
+
+## Lessons from the first BIOS session (2026-11-26, Lab, Gigabyte AB350M F22)
+
+- **Don't restart the daemon while the target is in firmware.** Each reconnect re-attaches the KVM's USB device, and the BIOS/GRUB may then ignore the keyboard. Rapid restarts also made the KVM's WebRTC fail ("Connection Issue Detected") until it was left alone for ~30 s.
+- Keys are held 80 ms (`KVM_HOLD_MS`); instant down/up taps are less reliable in firmware.
+- `sudo systemctl reboot --firmware-setup` (UEFI) lands in BIOS setup on its own; better than racing Delete after an ATX reset (POST video comes up ~50 s after reset, and Deletes during POST were missed).
+- `kvm shot` refuses when the UI says "No HDMI signal detected": the `<video>` keeps showing the last frame, which looked like a live but frozen BIOS screen.
+- `kvm type` sends one held key per character with a real Shift (Playwright's own `type` dropped Shift, so "(" arrived as "9" and "UUID" as "uuid").
+- In GRUB a real Enter was sometimes ignored while `kvm vkey Enter` worked; Ctrl combos (Ctrl+U) also did not register. If a key does nothing, try the `vkey` form.
+- On-screen modifiers (ShiftLeft etc.) latch until clicked again; `kvm text` shows "Keys:" with anything held.
+- `atx power-long` (4 s mouse hold on Power) did not visibly force the Lab off; with the Lab's BIOS "Soft-Off by PWR-BTTN: Instant-Off", a short `atx power` turns it off. The LED readout can lag by several seconds.
+- In the Lab BIOS, F10 does nothing inside the Smart Fan 5 page; Esc out to a main tab first.
 
 ## No secrets
 
