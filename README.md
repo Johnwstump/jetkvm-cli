@@ -55,7 +55,8 @@ The daemon and `kvm login` share the profile, so only one runs at a time.
 - `kvm type` sends one held key per character with a real Shift (Playwright's own `type` dropped Shift, so "(" arrived as "9" and "UUID" as "uuid").
 - In GRUB a real Enter was sometimes ignored while `kvm vkey Enter` worked; Ctrl combos (Ctrl+U) also did not register. If a key does nothing, try the `vkey` form.
 - On-screen modifiers (ShiftLeft etc.) latch until clicked again; `kvm text` shows "Keys:" with anything held.
-- `atx power-long` (4 s mouse hold on Power) did not visibly force the Lab off; with the Lab's BIOS "Soft-Off by PWR-BTTN: Instant-Off", a short `atx power` turns it off. The LED readout can lag by several seconds.
+- `kvm atx` calls the KVM's `setATXPowerAction` RPC directly. Holding the web UI's Power button sends `power-long` and then `power-short` on release, i.e. force off and straight back on. The LED readout can lag or stick; trust "No HDMI signal" more.
+- The Lab's firmware hung at POST (logo, or no video) with KVM USB classes "Keyboard, Mouse, Mass Storage and Audio"; with USB emulation off it POSTed (2026-11-27). `kvm ui-click "Disable USB Emulation"` lives under Settings > Advanced > Troubleshooting Mode.
 - In the Lab BIOS, F10 does nothing inside the Smart Fan 5 page; Esc out to a main tab first.
 
 ## No secrets

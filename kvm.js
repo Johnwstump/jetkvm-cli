@@ -43,6 +43,11 @@ async function launch(headless) {
         (window.__kvmHid ||= []).push(u ? [...u].map(b => b.toString(16).padStart(2, '0')).join(' ') : String(d));
         if (window.__kvmHid.length > 30) window.__kvmHid.shift();
       }
+      if (this.label === 'rpc') window.__kvmRpcCh = this; // so the CLI can make the UI's own RPC calls
+      if (this.label === 'rpc' && typeof d === 'string') { // last few JSON-RPC calls, for debugging (kvm rpclog)
+        (window.__kvmRpc ||= []).push(d.slice(0, 300));
+        if (window.__kvmRpc.length > 30) window.__kvmRpc.shift();
+      }
       return send.call(this, d);
     };
   });
@@ -141,17 +146,17 @@ async function daemon() {
     await ensure();
     await atxPanel();
     if (action === 'panel') return 'ATX panel open';
-    if (action === 'reset') await page.getByRole('button', { name: 'Reset', exact: true }).click();
-    else if (action === 'power') await page.getByRole('button', { name: 'Power', exact: true }).click();
-    else if (action === 'power-long') {
-      const long = page.getByRole('button', { name: /long/i });
-      if (await long.count()) await long.first().click();
-      else { // the panel says "Hold for 3s to force off": hold Power 4 s
-        const b = await page.getByRole('button', { name: 'Power', exact: true }).boundingBox();
-        await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
-        await page.mouse.down(); await sleep(4000); await page.mouse.up();
-      }
-    } else throw new Error('atx needs panel|power|reset|power-long');
+    // Make the same JSON-RPC call the panel's buttons make. Holding the Power button with the mouse
+    // sent power-long AND a power-short on release (force off, then straight back on).
+    const rpc = { power: 'power-short', 'power-long': 'power-long', reset: 'reset' }[action];
+    if (!rpc) throw new Error('atx needs panel|power|reset|power-long');
+    const ok = await page.evaluate(a => {
+      const ch = window.__kvmRpcCh;
+      if (!ch || ch.readyState !== 'open') return false;
+      ch.send(JSON.stringify({ jsonrpc: '2.0', method: 'setATXPowerAction', params: { action: a }, id: 'kvmcli-' + Date.now() }));
+      return true;
+    }, rpc);
+    if (!ok) throw new Error('KVM rpc channel not open');
     log('atx', action);
     return `atx ${action} pressed`;
   }
@@ -221,7 +226,10 @@ async function daemon() {
       const t = a.text;
       const el = page.getByRole('button', { name: t, exact: true }).or(page.getByRole('link', { name: t, exact: true }))
         .or(page.getByRole('switch', { name: t })).or(page.getByRole('checkbox', { name: t })).first();
-      await el.click({ timeout: 5000 }); await sleep(800); return `clicked ${t}`;
+      if (await el.count()) { await el.click({ timeout: 5000 }); await sleep(800); return `clicked ${t}`; }
+      // Fallback: a visible <button> whose text is exactly t (some JetKVM buttons have no accessible name)
+      const b = page.locator('button').filter({ hasText: new RegExp(`^\\s*${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`) }).first();
+      await b.scrollIntoViewIfNeeded(); await b.click({ timeout: 5000 }); await sleep(800); return `clicked ${t} (by text)`;
     },
     'ui-selects': () => page.evaluate(() => [...document.querySelectorAll('select')].map((s, i) =>
       `${i}: ${s.selectedOptions[0]?.text}  [${[...s.options].map(o => o.text).join(' | ')}]`)),
@@ -231,6 +239,7 @@ async function daemon() {
     },
     // debug, read-only: last HID messages sent to the KVM
     hid: () => page.evaluate(() => window.__kvmHid || []),
+    rpclog: () => page.evaluate(() => (window.__kvmRpc || []).filter(s => !/"(getVideoState|ping|getUsbState)"/.test(s))),
     // debug, read-only: the page's visible text (overlays such as "No signal" or connection errors)
     text: () => page.evaluate(() => document.body.innerText.slice(0, 3000)),
     stop: async () => { setTimeout(async () => { await ctx.close().catch(() => {}); process.exit(0); }, 100); return 'stopping'; },
