@@ -16,7 +16,7 @@ kvm key ArrowDown --repeat 5 --delay 150
 kvm key Shift+Tab F10 Enter Escape + -
 kvm type "some text"
 kvm atx panel              # just open the ATX panel (no buttons pressed)
-kvm atx power|reset|power-long   # ATX buttons; power-long holds Power 4 s (force off)
+kvm atx power|reset|power-long   # ATX buttons (work with the target off, no video needed); power-long holds Power 4 s (force off)
 kvm buttons                # debug: list the UI's visible buttons (read-only)
 kvm bios                   # ATX reset, Delete every 200 ms for 25 s, then a shot
 kvm vkey [KeyName...]      # click keys on the UI's on-screen keyboard; no args lists names (Enter, KeyA, ShiftLeft...)

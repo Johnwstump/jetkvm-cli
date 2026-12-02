@@ -142,10 +142,25 @@ async function daemon() {
     await btn('Reset').waitFor({ timeout: 5000 });
   }
 
+  // ATX needs the main view and the RPC channel, not video: the usual reason to press Power is
+  // that the target is off and sends no HDMI (seen 2026-12-02 after a closet power cut).
+  async function ensureRpc() {
+    if (atLogin(page)) throw new Error('at the login page: run `kvm login` first');
+    if (new URL(page.url()).pathname !== '/') await page.goto(KVM_URL, { waitUntil: 'domcontentloaded' });
+    for (let i = 0; i < 40; i++) {
+      const open = await page.evaluate(() => window.__kvmRpcCh?.readyState === 'open').catch(() => false);
+      if (open) return;
+      if (i === 20) { log('rpc channel not open, reloading'); await page.reload({ waitUntil: 'domcontentloaded' }); }
+      await sleep(500);
+    }
+    throw new Error('KVM rpc channel not open');
+  }
+
   async function atx(action) {
-    await ensure();
-    await atxPanel();
-    if (action === 'panel') return 'ATX panel open';
+    await ensureRpc();
+    if (action === 'panel') { await atxPanel(); return 'ATX panel open'; }
+    // The panel only shows the LEDs; the RPC below works without it, so don't let a flaky popover block a press.
+    await atxPanel().catch(e => log('atx panel not opened:', String(e.message || e).split('\n')[0]));
     // Make the same JSON-RPC call the panel's buttons make. Holding the Power button with the mouse
     // sent power-long AND a power-short on release (force off, then straight back on).
     const rpc = { power: 'power-short', 'power-long': 'power-long', reset: 'reset' }[action];
